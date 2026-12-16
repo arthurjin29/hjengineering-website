@@ -87,7 +87,7 @@ function renderDiagram(beam, view) {
   // geometrically impossible leg, !su.valid, stays red).
   const angleGoverns = !view.detached;
   const frontBad = angleGoverns && (su.frontAngleDeg < (fr.min - 0.5) || su.frontAngleDeg > (fr.max + 0.5));
-  const rearBad = angleGoverns && (!rr || su.rearAngleDeg < (rr.min - 0.5) || su.rearAngleDeg > (rr.max + 0.5));
+  const rearBad = angleGoverns && (!rr || su.rearAngleDeg < (rr.min - 0.5) || su.rearLevelDeg > (rr.max + 0.5));
   const frontColor = (frontBad || !su.valid) ? '#c0392b' : '#1f6feb';
   const rearColor = (rearBad || !su.valid) ? '#c0392b' : '#0a7d2c';
   const capLen = (beam.rigging && beam.rigging.max_sling_len_mm) || 0;
@@ -546,11 +546,11 @@ function renderMaxirigChainBlock(beam, view) {
   const SY = wy => ((maxY - wy) * scale).toFixed(1);
   const Spx = mm => (mm * scale).toFixed(1);
   const ok = view.ok, accent = ok ? '#0a7d2c' : '#c0392b';
-  const fr = rig.front_sling_deg || { min: 75, max: 90 }, rr = rig.rear_sling_deg || { min: 30, max: 60 };
+  const fr = rig.front_sling_deg || { min: 80, max: 90 }, rr = rig.rear_sling_deg || { min: 30, max: 60 };
   // Detached (load set down): beam hangs empty, rig-angle window no longer governs — see GTC renderer.
   const angleGoverns = !view.detached;
   const frontBad = angleGoverns && (su.frontAngleDeg < (fr.min - 0.5) || su.frontAngleDeg > (fr.max + 0.5));
-  const rearBad = angleGoverns && (su.rearAngleDeg < (rr.min - 0.5) || su.rearAngleDeg > (rr.max + 0.5));
+  const rearBad = angleGoverns && (su.rearAngleDeg < (rr.min - 0.5) || su.rearLevelDeg > (rr.max + 0.5));
   const frontColor = (frontBad || !su.valid) ? '#c0392b' : '#1f6feb';
   const rearColor = (rearBad || !su.valid) ? '#c0392b' : '#0a7d2c';
   const capLen = rig.max_sling_len_mm || 8000;

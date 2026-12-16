@@ -3,15 +3,20 @@
 // beams have no such block, so derive one: 8 m soft cap, GTC front/chain-block bands, rear-angle
 // window from beam.rigging.max_rear_deg (else 30-60 deg, flagged as assumed). Shared by app.js and
 // findSuitableBeams so there is one source of truth.
-function resolveRig(beam) {
+// With lugId, an ASSUMED 60 deg limit rises to the maker's own printed sling angle at that lug where that
+// is steeper (Arthur 2026-12-16) - 60 was failing rigs shallower than the maker's. A stated limit never
+// moves. Without lugId the limit stays 60: solveHeadMm opens rigs (and the finder offers them) below that.
+function resolveRig(beam, lugId) {
   if (!beam) return null;
   if (beam.maker !== 'Maxirig') return beam.rigging;
   const mr = beam.rigging && beam.rigging.max_rear_deg;
+  const maker = mr == null && lugId != null ? fixedSlingGeometry(beam, lugId) : { valid: false };
+  const assumedMax = maker.valid ? Math.max(60, maker.rearDeg) : 60;
   return {
     head_height_mm: 3000, max_sling_len_mm: 8000,
     chain_block_mm: { min: 500, max: 6000 },
-    front_sling_deg: { min: 75, max: 90 },
-    rear_sling_deg: { min: 30, max: mr != null ? mr : 60 },
+    front_sling_deg: { min: 80, max: 90 },   // up to 10 deg lean toward the rear (Arthur 2026-12-16)
+    rear_sling_deg: { min: 30, max: mr != null ? mr : assumedMax },
     rearAssumed: mr == null
   };
 }
@@ -42,6 +47,10 @@ function solveHeadMm(beam, lugId, holeIndex, loadKg, wingKg) {
   }
   return { headMm: best, su: bestSu };
 }
+
+// Beam tilt the tool accepts (Arthur 2026-12-16): load end high (tiltDeg < 0) by any amount, as on landing; never
+// low - the Maxirig op guides say "shall not be used with any forward tilt". 0.5 = the sling angles' tolerance.
+function tiltOk(tiltDeg) { return tiltDeg <= 0.5; }
 
 function lugById(beam, lugId) {
   return beam.offset_lugs.find(l => l.id === Number(lugId));
@@ -104,11 +113,17 @@ function balanceBallast(beam, lugId, loadKg, wingKg) {
       ' has no rated counterweight position — prohibition filter disabled for this lug.');
     for (let i = 0; i < n; i++) allowed.push(i);
   }
-  let chosen = -1, chosenBL = Infinity, maxBL = -Infinity, maxIdx = allowed[0];
+  // Maxirig: the maker chart governs capacity and can sit a few kg under the moment calc, so a position
+  // that balances the load may still not be rated for it (MX#OLB4 lug E, 609 kg: 4-6 balances 610 but is
+  // charted 605). Prefer positions that pass both; if none does, the moment pick stands and fails on the chart.
+  const rated = i => beam.maker !== 'Maxirig' || capacityCheck(beam, lugId, beam.ballast.holes[i], loadKg, useWing).ok;
+  let chosen = -1, chosenBL = Infinity, chosenRated = false, maxBL = -Infinity, maxIdx = allowed[0];
   for (const i of allowed) {
     const bl = balancingLoad(beam, lugId, i, wingKg);
     if (bl > maxBL) { maxBL = bl; maxIdx = i; }
-    if (bl >= loadKg - 0.5 && bl < chosenBL) { chosenBL = bl; chosen = i; }
+    if (bl < loadKg - 0.5) continue;
+    const ok = rated(i);
+    if (ok !== chosenRated ? ok : bl < chosenBL) { chosenBL = bl; chosen = i; chosenRated = ok; }
   }
   const supported = chosen >= 0;                  // a hole can balance/over-balance the load
   const holeIndex = supported ? chosen : maxIdx;  // else show the rear-most (max C/W moment)
@@ -401,6 +416,11 @@ function suspensionGeometry(beam, lugId, holeIndex, loadKg, headMm, rearLegMm, w
   return {
     R, T, Lr, c, valid,
     tiltDeg: beta * 180 / Math.PI,
+    // rear leg's angle once this rig is LEVEL (hook plumb over the CoG): what the maker's back-chain limit is drawn
+    // at. It does not move with tilt, so the load end may rise freely and letting out the block hides no steep rig.
+    // A top sling shorter than the CoG offset c can never hang level: Infinity fails every limit.
+    canLevel: Math.abs(c) < T,
+    rearLevelDeg: Math.abs(c) < T ? Math.atan2(Math.sqrt(T * T - c * c), R - c) * 180 / Math.PI : Infinity,
     frontAngleDeg: frontAngle * 180 / Math.PI,
     rearAngleDeg: rearAngle * 180 / Math.PI,
     LrLevel,
@@ -411,6 +431,7 @@ function suspensionGeometry(beam, lugId, holeIndex, loadKg, headMm, rearLegMm, w
 
 // GTC chart guide: the chart's nearest usable C/W position for a load. The printed chart can
 // differ from the moment calculation (it is a guide); the moment calc is authoritative for balance.
+// A Maxirig chart also governs capacity, so there only cells that carry the load count (null if none does).
 function chartGuide(beam, lugId, loadKg, useWing) {
   // Must follow the SAME chart as the prohibition rule, or the guide can name a position the
   // governing chart strikes out — exactly what "a struck-out cell is a hard stop" forbids.
@@ -419,6 +440,7 @@ function chartGuide(beam, lugId, loadKg, useWing) {
   let best = null;
   beam.ballast.holes.forEach((h, i) => {
     const c = col[h];
+    if (beam.maker === 'Maxirig' && c < loadKg) return;
     if (c != null && (best === null || Math.abs(c - loadKg) < Math.abs(best.cap - loadKg)))
       best = { hole: h, holeIndex: i, cap: c };
   });
@@ -582,12 +604,12 @@ function chartTableHtml(beam, opts) {
 // Requirement-first finder: given a load and a required offset (metres), return the beams that can
 // rig the lift, each reported at its smallest qualifying-offset lug. A lug qualifies only if the
 // offset is met AND the load is within capacity AND a counterweight position balances it AND the
-// recommended rig keeps the rear sling < 60 deg and the beam tilt < 15 deg. All beams are judged in
+// recommended rig keeps the rear sling < 60 deg and the beam tilt acceptable (tiltOk). All beams are judged in
 // the counterweight-balancing (moment) sense; capacity ceiling is WLL for GTC, the certified cell
 // for Maxirig. Sorted smallest-suitable-first (ascending WLL, rear-angle tie-break). Pure, no DOM.
 function findSuitableBeams(beams, loadKg, offsetM) {
   if (!(loadKg > 0) || !(offsetM > 0)) return [];
-  const REAR_MAX = 60, TILT_MAX = 15;
+  const REAR_MAX = 60;
   const out = [];
   for (const beam of beams) {
     // qualifying lugs, smallest offset first
@@ -605,7 +627,7 @@ function findSuitableBeams(beams, loadKg, offsetM) {
       const su = solveHeadMm(beam, lug.id, bal.holeIndex, loadKg, 0).su;
       if (!su.valid) continue;                            // legs can't close a triangle
       if (su.rearAngleDeg >= REAR_MAX) continue;          // rear sling must be < 60 deg
-      if (Math.abs(su.tiltDeg) >= TILT_MAX) continue;     // beam must sit within 15 deg of level
+      if (!tiltOk(su.tiltDeg)) continue;
       const fr = rig.front_sling_deg;
       if (su.frontAngleDeg < fr.min - 0.5 || su.frontAngleDeg > fr.max + 0.5) continue;  // front sling must sit in the app's acceptance window (else it opens NOT OK)
       out.push({
@@ -621,4 +643,4 @@ function findSuitableBeams(beams, loadKg, offsetM) {
   return out;
 }
 
-if (typeof module !== 'undefined') module.exports = { lugById, lugLabel, levelPick, manualPick, snapPosition, levellingKg, capacityLabel, maxirigPanel, solveHeadMm, balanceBallast, positionAllowed, chartFor, capacityCheck, slingGeometry, balancingLoad, evaluateHole, selectConfig, combinedCogX, suspensionGeometry, slingTensions, chartGuide, maxWllAtLug, fixedSlingGeometry, chartTableHtml, resolveRig, findSuitableBeams };
+if (typeof module !== 'undefined') module.exports = { tiltOk, lugById, lugLabel, levelPick, manualPick, snapPosition, levellingKg, capacityLabel, maxirigPanel, solveHeadMm, balanceBallast, positionAllowed, chartFor, capacityCheck, slingGeometry, balancingLoad, evaluateHole, selectConfig, combinedCogX, suspensionGeometry, slingTensions, chartGuide, maxWllAtLug, fixedSlingGeometry, chartTableHtml, resolveRig, findSuitableBeams };

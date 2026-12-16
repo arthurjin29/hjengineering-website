@@ -123,12 +123,13 @@ function levelLrForHole(holeIndex) {
 function calc() {
   state.beam = currentBeam();
   state.frame = null;   // fresh Calculate recomputes the view frame (drag/sliders reuse it thereafter)
-  state.rig = resolveRig(state.beam);   // GTC rigging, or a derived one for Maxirig chain-block mode
   state.lugId = Number(document.querySelector('input[name=lug]:checked').value);
+  state.rig = resolveRig(state.beam, state.lugId);   // GTC rigging, or a derived one for Maxirig chain-block mode
   state.loadKg = Number($('load').value);
   if (!(state.loadKg > 0)) { rejectLoad(); return; }   // reject blank / zero / negative load
   // head height (top sling) defaults to the 8 m soft cap, kept within the rear-angle range
-  const rr0 = state.rig.rear_sling_deg, capLen = state.rig.max_sling_len_mm || 8000;
+  // (no lugId: the slider spans the opening window; a steeper per-lug limit only leaves room to re-level)
+  const rr0 = resolveRig(state.beam).rear_sling_deg, capLen = state.rig.max_sling_len_mm || 8000;
   const hMin = lugRun() * Math.tan(rr0.min * Math.PI / 180), hMax = lugRun() * Math.tan(rr0.max * Math.PI / 180);
   // Ballast first: the head solver needs the hole, and balanceBallast does not depend on the head.
   state.holeIndex = window.balanceBallast(state.beam, state.lugId, state.loadKg, wingKg()).holeIndex;
@@ -327,8 +328,9 @@ $('detach').addEventListener('change', () => { state.detached = $('detach').chec
 function acceptance(su, ev) {
   const fr = state.rig.front_sling_deg, rr = state.rig.rear_sling_deg;
   const frontOk = su.valid && su.frontAngleDeg >= fr.min - 0.5 && su.frontAngleDeg <= fr.max + 0.5;
-  const rearOk = su.valid && su.rearAngleDeg >= rr.min - 0.5 && su.rearAngleDeg <= rr.max + 0.5;
-  return { frontOk, rearOk, ok: ev.ok && su.valid && frontOk && rearOk, fr, rr };
+  const rearOk = su.valid && su.rearAngleDeg >= rr.min - 0.5 && su.rearLevelDeg <= rr.max + 0.5;
+  const tiltOk = su.valid && window.tiltOk(su.tiltDeg);
+  return { frontOk, rearOk, tiltOk, ok: ev.ok && su.valid && tiltOk && frontOk && rearOk, fr, rr };
 }
 
 // Union view frame over the attached state and the detached state at the chain block's current,
@@ -419,7 +421,12 @@ function renderBeamFlags() {
     (b.flags || []).forEach(f => out.push(f));
     if (state.rigMode === 'chainblock') {
       out.push(`Chain-block rigging is not the Maxirig-documented sling set — capacities per ${b.wll_source === 'certified' ? 'certified' : 'maker'} chart; CPEng to verify rigging.`);
-      if (state.rig && state.rig.rearAssumed) out.push('Rear-leg angle window assumed 30–60° — not stated by Maxirig.');
+      if (state.rig && state.rig.rearAssumed) {
+        const max = Math.round(state.rig.rear_sling_deg.max * 10) / 10;
+        out.push(max > 60
+          ? `Rear-leg angle window assumed 30–${max}° at lug ${window.lugLabel(b, state.lugId)} — not stated by Maxirig; the upper limit is the angle of its own sling set.`
+          : 'Rear-leg angle window assumed 30–60° — not stated by Maxirig.');
+      }
       // Wings ARE modelled on this path (mass rides the C/W, amended chart governs). State which
       // case is active so the operator can check it against what is physically bolted on.
       if (hasWingOption(b)) {
@@ -443,7 +450,7 @@ function updateDetachedPanel(su, tension) {
   const lugX = lugObj().x_mm;
   const cogX = window.combinedCogX(state.beam, state.lugId, 0, state.holeIndex, wingKg());
   const behind = ((cogX - lugX) / 1000).toFixed(2);
-  const slack = su.valid && su.frontAngleDeg < state.rig.front_sling_deg.min;
+  const slack = su.valid && su.frontAngleDeg < 75;   // empty-beam swing, not the rigging lean limit
   const swing = su.level ? 'stays level' : `swings ${Math.abs(su.tiltDeg).toFixed(0)}° ${su.tiltDeg < 0 ? 'rear-down' : 'rear-up'}`;
   const msgs = [`Empty-beam CoG jumps to ${(cogX/1000).toFixed(2)} m (${behind} m behind the offset lug).`];
   if (slack || !su.valid) msgs.push('Top sling goes slack — the rear leg / chain block carries the empty beam.');
@@ -468,6 +475,8 @@ function failReason(su, ev, acc) {
   }
   if (!ev.inRange) return 'counterweight under-balances the load';
   if (!su.valid) return 'rear leg cannot reach';
+  if (!su.canLevel) return 'top sling too short to level the beam';
+  if (!acc.tiltOk) return 'load end tilted down';
   if (!acc.rearOk) return 'rear leg angle out of range';
   if (!acc.frontOk) return 'top sling angle out of range';
   return 'see notes below';
@@ -484,12 +493,18 @@ function updatePanel(su, ev, acc, tension) {
   const levelCb = clamp(su.LrLevel - state.fixedTailMm, cb.min, cb.max);
   const msgs = ev.messages.slice();
   if (!su.valid) msgs.push('Rear leg cannot reach — adjust chain block / head height.');
-  if (su.valid && !rearOk) msgs.push(`Rear leg ${su.rearAngleDeg.toFixed(0)}° exceeds the ${rr.max}° max — reduce the head height.`);
+  if (su.valid && su.canLevel && !rearOk) msgs.push(`Rear leg ${su.rearLevelDeg.toFixed(0)}° with the beam level exceeds the ${Math.round(rr.max * 10) / 10}° max — reduce the head height.`);
   // Chain block is MINOR adjustment: the counterweight is the primary balance.
   if (su.valid && !ev.inRange) {
     msgs.push(`Move the counterweight to hole ${rec.hole} to balance — the chain block is for minor levelling only, not gross balancing.`);
   } else if (su.valid && !su.level) {
-    msgs.push(`Minor: set chain block to ${(levelCb / 1000).toFixed(2)} m to level (or press “Level the beam”).`);
+    const needCb = su.LrLevel - state.fixedTailMm, rcMin = Number($('rc').min), rcMax = Number($('rc').max);
+    if (su.canLevel && needCb >= cb.min && needCb <= cb.max)
+      msgs.push(`Minor: set chain block to ${(levelCb / 1000).toFixed(2)} m to level (or press “Level the beam”).`);
+    else if (!su.canLevel || su.LrLevel < rcMin + cb.min || su.LrLevel > rcMax + cb.max)
+      msgs.push(`The rear chain and chain block cannot level the beam with this top sling: ${su.canLevel && su.LrLevel > rcMax + cb.max ? 'shorten' : 'lengthen'} the top sling.`);
+    else
+      msgs.push(`The chain block alone cannot level the beam: set the rear chain to ${(clamp(su.LrLevel - cb.max + 500, rcMin, rcMax) / 1000).toFixed(2)} m, then press “Level the beam”.`);
   }
   if (su.valid && ev.inRange && !frontOk) msgs.push(`Top sling ${su.frontAngleDeg.toFixed(0)}° is outside the ${fr.min}–${fr.max}° range.`);
   // soft length cap (warn only) on the flexible elements: top sling + top chain
@@ -507,7 +522,7 @@ function updatePanel(su, ev, acc, tension) {
       ` &nbsp; Ballast hole: <strong>${ev.hole}</strong>` +
       (ev.holeIndex === rec.holeIndex ? ' <span class="muted">(recommended)</span>' : ` <span class="muted">(recommended: ${rec.hole})</span>`) +
       `<br/>Hole ${ev.hole} balances <strong>${ev.balancingLoadKg.toFixed(0)} kg</strong> &nbsp; Capacity util: ${util}` +
-      `<br/>Beam: <strong>${tilt}</strong> &nbsp; Top sling ${su.valid ? su.frontAngleDeg.toFixed(0) + '°' : '—'} &nbsp; Rear leg ${su.valid ? su.rearAngleDeg.toFixed(0) + '°' : '—'} &nbsp; head ${(su.T/1000).toFixed(2)} m` +
+      `<br/>Beam: <strong>${tilt}</strong> &nbsp; Top sling ${su.valid ? su.frontAngleDeg.toFixed(0) + '°' : '—'} &nbsp; Rear leg ${su.valid ? su.rearAngleDeg.toFixed(0) + '°' + (su.level ? '' : su.canLevel ? ` (${su.rearLevelDeg.toFixed(0)}° when level)` : '') : '—'} &nbsp; head ${(su.T/1000).toFixed(2)} m` +
       `<br/>Tension (static): ${fmtTension(tension)}` +
       `<br/>Counterweight ${((ev.holeXMm - lugObj().x_mm) / 1000).toFixed(2)} m from lug ${window.lugLabel(state.beam, state.lugId)}` +
       chartGuideLine(ev)) +
